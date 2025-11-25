@@ -1,0 +1,223 @@
+---
+- name: Configure GitHub Actions Runner for Docker Builds
+  hosts: all
+  become: yes
+  gather_facts: yes
+
+  vars:
+    docker_version: "5:24.0.7-1~ubuntu.22.04~jammy"
+    buildx_version: "v0.12.0"
+    docker_compose_version: "v2.23.3"
+
+  tasks:
+    - name: Wait for cloud-init to complete
+      command: cloud-init status --wait
+      changed_when: false
+
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+        cache_valid_time: 3600
+
+    - name: Install required system packages
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+          - software-properties-common
+          - python3-pip
+          - python3-setuptools
+          - build-essential
+          - git
+          - jq
+          - unzip
+        state: present
+
+    - name: Add Docker GPG key
+      apt_key:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        state: present
+
+    - name: Add Docker repository
+      apt_repository:
+        repo: "deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+        filename: docker
+
+    - name: Install Docker packages
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: yes
+
+    - name: Ensure Docker service is started and enabled
+      systemd:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Configure Docker daemon for optimal builds
+      copy:
+        content: |
+          {
+            "log-driver": "json-file",
+            "log-opts": {
+              "max-size": "10m",
+              "max-file": "3"
+            },
+            "storage-driver": "overlay2",
+            "max-concurrent-downloads": 10,
+            "max-concurrent-uploads": 10,
+            "features": {
+              "buildkit": true
+            },
+            "builder": {
+              "gc": {
+                "enabled": true,
+                "defaultKeepStorage": "20GB"
+              }
+            }
+          }
+        dest: /etc/docker/daemon.json
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Restart Docker
+
+    - name: Add runner user to docker group
+      user:
+        name: runner
+        groups: docker
+        append: yes
+
+    - name: Install AWS CLI v2
+      shell: |
+        cd /tmp
+        curl "https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip" -o "awscliv2.zip"
+        unzip -o awscliv2.zip
+        ./aws/install --update
+        rm -rf aws awscliv2.zip
+      args:
+        creates: /usr/local/bin/aws
+
+    - name: Install docker-compose standalone (backup)
+      get_url:
+        url: "https://github.com/docker/compose/releases/download/{{ docker_compose_version }}/docker-compose-linux-x86_64"
+        dest: /usr/local/bin/docker-compose
+        mode: '0755'
+
+    - name: Create Docker buildx builder
+      become: yes
+      become_user: runner
+      shell: |
+        docker buildx create --name multiplatform --driver docker-container --use --bootstrap || true
+        docker buildx inspect --bootstrap
+      args:
+        executable: /bin/bash
+
+    - name: Configure BuildKit cache
+      file:
+        path: /var/lib/docker/buildkit
+        state: directory
+        owner: root
+        group: docker
+        mode: '0775'
+
+    - name: Install Docker credential helper for ECR
+      shell: |
+        cd /tmp
+        wget https://amazon-ecr-credential-helper-releases.s3.us-east-2.amazonaws.com/0.7.1/linux-amd64/docker-credential-ecr-login
+        chmod +x docker-credential-ecr-login
+        mv docker-credential-ecr-login /usr/local/bin/
+      args:
+        creates: /usr/local/bin/docker-credential-ecr-login
+
+    - name: Configure Docker to use ECR credential helper
+      become: yes
+      become_user: runner
+      copy:
+        content: |
+          {
+            "credHelpers": {
+              "public.ecr.aws": "ecr-login",
+              "*.dkr.ecr.*.amazonaws.com": "ecr-login"
+            }
+          }
+        dest: /home/runner/.docker/config.json
+        owner: runner
+        group: runner
+        mode: '0600'
+
+    - name: Configure git for runner user
+      become: yes
+      become_user: runner
+      git_config:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        scope: global
+      loop:
+        - { name: 'user.name', value: 'GitHub Actions Runner' }
+        - { name: 'user.email', value: 'runner@github-actions.local' }
+
+    - name: Create workspace directory
+      file:
+        path: /home/runner/actions-runner/_work
+        state: directory
+        owner: runner
+        group: runner
+        mode: '0755'
+
+    - name: Set up log rotation for Docker
+      copy:
+        content: |
+          /var/lib/docker/containers/*/*.log {
+            rotate 7
+            daily
+            compress
+            missingok
+            delaycompress
+            copytruncate
+          }
+        dest: /etc/logrotate.d/docker-containers
+        owner: root
+        group: root
+        mode: '0644'
+
+    - name: Configure system limits for Docker builds
+      pam_limits:
+        domain: runner
+        limit_type: "{{ item.limit_type }}"
+        limit_item: "{{ item.limit_item }}"
+        value: "{{ item.value }}"
+      loop:
+        - { limit_type: 'soft', limit_item: 'nofile', value: '65536' }
+        - { limit_type: 'hard', limit_item: 'nofile', value: '65536' }
+        - { limit_type: 'soft', limit_item: 'nproc', value: '32768' }
+        - { limit_type: 'hard', limit_item: 'nproc', value: '32768' }
+
+    - name: Clean up old Docker resources
+      shell: |
+        docker system prune -af --volumes --filter "until=24h" || true
+      changed_when: false
+
+    - name: Display system information
+      debug:
+        msg:
+          - "Docker version: {{ ansible_facts['docker_version'] | default('Not available') }}"
+          - "System ready for Docker builds"
+          - "Runner user configured with Docker access"
+          - "AWS CLI and ECR credential helper installed"
+
+  handlers:
+    - name: Restart Docker
+      systemd:
+        name: docker
+        state: restarted

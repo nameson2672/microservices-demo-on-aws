@@ -1,0 +1,198 @@
+name: Build and Push Docker Images to ECR
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  AWS_REGION: us-east-1
+  TF_VERSION: 1.6.0
+  ANSIBLE_VERSION: 2.15.0
+
+jobs:
+  provision-runner:
+    name: Provision EC2 Runner
+    runs-on: ubuntu-latest
+    outputs:
+      runner-name: ${{ steps.runner-info.outputs.runner-name }}
+      instance-id: ${{ steps.runner-info.outputs.instance-id }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: ./terraform
+        run: terraform init
+
+      - name: Terraform Plan
+        working-directory: ./terraform
+        run: |
+          terraform plan \
+            -var="github_token=${{ secrets.GH_PAT_TOKEN }}" \
+            -var="github_repo=${{ github.repository }}" \
+            -out=tfplan
+
+      - name: Terraform Apply
+        working-directory: ./terraform
+        run: terraform apply -auto-approve tfplan
+
+      - name: Get Runner Info
+        id: runner-info
+        working-directory: ./terraform
+        run: |
+          RUNNER_NAME=$(terraform output -raw runner_name)
+          INSTANCE_ID=$(terraform output -raw instance_id)
+          echo "runner-name=$RUNNER_NAME" >> $GITHUB_OUTPUT
+          echo "instance-id=$INSTANCE_ID" >> $GITHUB_OUTPUT
+
+      - name: Wait for runner to be ready
+        run: |
+          echo "Waiting for runner to register..."
+          for i in {1..60}; do
+            if gh api repos/${{ github.repository }}/actions/runners | jq -e '.runners[] | select(.name=="${{ steps.runner-info.outputs.runner-name }}" and .status=="online")' > /dev/null; then
+              echo "Runner is online!"
+              exit 0
+            fi
+            echo "Waiting... ($i/60)"
+            sleep 10
+          done
+          echo "Runner failed to come online"
+          exit 1
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT_TOKEN }}
+
+  build-and-push:
+    name: Build and Push Images
+    needs: provision-runner
+    runs-on: self-hosted
+
+    strategy:
+      matrix:
+        image:
+          - name: api-service
+            context: ./services/api
+            dockerfile: Dockerfile
+          - name: web-frontend
+            context: ./services/web
+            dockerfile: Dockerfile
+          - name: worker-service
+            context: ./services/worker
+            dockerfile: Dockerfile
+          - name: auth-service
+            context: ./services/auth
+            dockerfile: Dockerfile
+          - name: notification-service
+            context: ./services/notification
+            dockerfile: Dockerfile
+          - name: payment-service
+            context: ./services/payment
+            dockerfile: Dockerfile
+          - name: analytics-service
+            context: ./services/analytics
+            dockerfile: Dockerfile
+          - name: logging-service
+            context: ./services/logging
+            dockerfile: Dockerfile
+          - name: cache-service
+            context: ./services/cache
+            dockerfile: Dockerfile
+          - name: gateway-service
+            context: ./services/gateway
+            dockerfile: Dockerfile
+      fail-fast: false
+      max-parallel: 3
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.login-ecr.outputs.registry }}/${{ matrix.image.name }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.image.context }}
+          file: ${{ matrix.image.context }}/${{ matrix.image.dockerfile }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            BUILD_DATE=${{ github.event.head_commit.timestamp }}
+            VCS_REF=${{ github.sha }}
+            VERSION=${{ github.ref_name }}
+
+      - name: Image digest
+        run: echo "Built and pushed ${{ matrix.image.name }} with digest ${{ steps.build.outputs.digest }}"
+
+  cleanup:
+    name: Cleanup EC2 Runner
+    needs: [provision-runner, build-and-push]
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        working-directory: ./terraform
+        run: terraform init
+
+      - name: Terraform Destroy
+        working-directory: ./terraform
+        run: terraform destroy -auto-approve
